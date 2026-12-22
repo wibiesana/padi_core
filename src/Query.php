@@ -22,7 +22,7 @@ use PDO;
  */
 class Query
 {
-    public const VERSION = '2.1.16';
+    public const VERSION = '2.1.17';
 
     protected ?PDO $db = null;
     protected ?string $connectionName = null;
