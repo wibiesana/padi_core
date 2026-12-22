@@ -53,12 +53,21 @@ abstract class ActiveRecord
 
     /**
      * Cache of table columns to avoid repeated introspection
+     * Keyed by "{connection}:{table}" to prevent multi-DB collisions.
      * @var array<string,array>
      */
     private static array $columnsCache = [];
 
     /**
+     * O(1) lookup map cache for table columns
+     * Keyed by "{connection}:{table}".
+     * @var array<string,array<string,bool>>
+     */
+    private static array $columnsMapCache = [];
+
+    /**
      * Timestamps for columns cache entries (used for TTL-based invalidation)
+     * Keyed by "{connection}:{table}".
      * @var array<string,int>
      */
     private static array $columnsCacheTtl = [];
@@ -80,7 +89,17 @@ abstract class ActiveRecord
     public static function clearColumnsCache(): void
     {
         self::$columnsCache    = [];
+        self::$columnsMapCache = [];
         self::$columnsCacheTtl = [];
+    }
+
+    /**
+     * Build a connection-scoped table count cache key to avoid multi-DB collisions.
+     */
+    protected function getTableCountCacheKey(string $suffix = ''): string
+    {
+        $conn = $this->connection ?? 'default';
+        return "table_count:{$conn}:{$this->table}{$suffix}";
     }
 
     /**
@@ -133,13 +152,11 @@ abstract class ActiveRecord
         $flat = [];
         foreach ($relations as $relation) {
             if (is_array($relation)) {
-                $flat = array_merge($flat, $relation);
+                array_push($flat, ...$relation);
+            } elseif (!str_contains($relation, ':') && str_contains($relation, ',')) {
+                array_push($flat, ...array_map('trim', explode(',', $relation)));
             } else {
-                if (strpos($relation, ':') === false && strpos($relation, ',') !== false) {
-                    $flat = array_merge($flat, array_map('trim', explode(',', $relation)));
-                } else {
-                    $flat[] = trim($relation);
-                }
+                $flat[] = trim($relation);
             }
         }
         $this->with = array_merge($this->with, $flat);
@@ -175,8 +192,10 @@ abstract class ActiveRecord
 
         $conditions = ['OR'];
 
-        // Auto search all fillable columns of current table
-        foreach ($instance->fillable as $field) {
+        // Auto search fillable columns excluding hidden sensitive fields
+        $searchableFields = array_diff($instance->fillable, $instance->hidden);
+        foreach ($searchableFields as $field) {
+            $instance->validateIdentifier((string)$field);
             $conditions[] = ["{$instance->table}.{$field}", $likeOp, $term];
         }
 
@@ -184,7 +203,7 @@ abstract class ActiveRecord
 
         // Auto join & search audit user fields if audit is enabled and table contains audit columns
         if ($instance->useAudit) {
-            $tableCols = $instance->getTableColumns();
+            $tableColMap = $instance->getTableColumnsMap();
             $defaults = [
                 'created_by' => 'created_by',
                 'updated_by' => 'updated_by',
@@ -192,13 +211,13 @@ abstract class ActiveRecord
             $fields = array_merge($defaults, $instance->auditFields ?: []);
 
             // Join creator user if created_by column exists
-            if (empty($tableCols) || in_array($fields['created_by'], $tableCols, true)) {
+            if (empty($tableColMap) || isset($tableColMap[$fields['created_by']])) {
                 $query->leftJoin('users AS creator', "{$instance->table}.{$fields['created_by']} = creator.id");
                 $conditions[] = ['creator.username', $likeOp, $term];
             }
 
             // Join updater user if updated_by column exists
-            if (empty($tableCols) || in_array($fields['updated_by'], $tableCols, true)) {
+            if (empty($tableColMap) || isset($tableColMap[$fields['updated_by']])) {
                 $query->leftJoin('users AS updater', "{$instance->table}.{$fields['updated_by']} = updater.id");
                 $conditions[] = ['updater.username', $likeOp, $term];
             }
@@ -273,12 +292,12 @@ abstract class ActiveRecord
             $columnsPart = null;
 
             // Handle dot notation for nested: "relation.child"
-            if (strpos($baseRelation, '.') !== false) {
+            if (str_contains($baseRelation, '.')) {
                 [$baseRelation, $nestedPart] = explode('.', $baseRelation, 2);
             }
 
             // Handle column specification: "relation:id,name"
-            if (strpos($baseRelation, ':') !== false) {
+            if (str_contains($baseRelation, ':')) {
                 [$baseRelation, $columnsPart] = explode(':', $baseRelation, 2);
             }
 
@@ -294,134 +313,180 @@ abstract class ActiveRecord
         }
 
         foreach ($groupedRelations as $relation => $config) {
-            if (method_exists($this, $relation)) {
-                $relationConfig = $this->$relation();
-                $columnsOverride = $config['columns'];
-                $nestedRelations = $config['nested'];
+            // Prevent calling base ActiveRecord methods (e.g. deleteAll, clearColumnsCache) via relation names
+            if (method_exists(self::class, $relation) || !method_exists($this, $relation)) {
+                continue;
+            }
 
-                // Collect IDs safely (handle scalar, non-empty, and composite/array local keys)
-                $localKey = $relationConfig['local_key'];
-                if (is_array($localKey)) {
-                    // Composite key: not supported for simple IN query eager load, skip
-                    continue;
+            $relationConfig = $this->$relation();
+            if (
+                !is_array($relationConfig)
+                || !isset($relationConfig['type'], $relationConfig['model'], $relationConfig['local_key'], $relationConfig['foreign_key'])
+            ) {
+                continue;
+            }
+
+            $columnsOverride = $config['columns'];
+            $nestedRelations = $config['nested'];
+
+            // Collect IDs safely (handle scalar, non-empty, and composite/array local keys)
+            $localKey = $relationConfig['local_key'];
+            if (is_array($localKey)) {
+                // Composite key: not supported for simple IN query eager load, skip
+                continue;
+            }
+
+            $ids = array_column($results, $localKey);
+            // Filter only scalar values (int, string) to prevent "Array to string conversion" if already loaded as array/relation
+            $scalarIds = array_filter($ids, static fn($id): bool => is_scalar($id) && $id !== '');
+            $ids = array_values(array_unique($scalarIds)); // Optimization: Unique IDs only
+
+            if (empty($ids)) continue;
+
+            // Determine columns to select
+            $selectColumns = $columnsOverride ?? $relationConfig['columns'] ?? ['*'];
+
+            // Validate relation column names
+            foreach ($selectColumns as $col) {
+                if ($col !== '*') {
+                    $this->validateIdentifier((string)$col, true);
                 }
+            }
 
-                $ids = array_column($results, $localKey);
-                // Filter only scalar values (int, string) to prevent "Array to string conversion" if already loaded as array/relation
-                $scalarIds = array_filter($ids, static fn($id): bool => is_scalar($id) && $id !== '');
-                $ids = array_values(array_unique($scalarIds)); // Optimization: Unique IDs only
-
-                if (empty($ids)) continue;
-
-                $placeholders = implode(',', array_fill(0, count($ids), '?'));
-
-                // Determine columns to select
-                $selectColumns = $columnsOverride ?? $relationConfig['columns'] ?? ['*'];
-
-                // Validate relation column names
-                foreach ($selectColumns as $col) {
-                    if ($col !== '*') {
-                        $this->validateIdentifier((string)$col, true);
-                    }
+            // Ensure the foreign key is selected to allow mapping back to parent
+            if ($selectColumns !== ['*'] && !in_array('*', $selectColumns, true) && $relationConfig['type'] !== 'belongsToMany') {
+                $fk = $relationConfig['foreign_key'];
+                if (!in_array($fk, $selectColumns, true)) {
+                    $selectColumns[] = $fk;
                 }
+            }
 
-                // Ensure the foreign key is selected to allow mapping back to parent
-                if ($selectColumns !== ['*'] && !in_array('*', $selectColumns) && $relationConfig['type'] !== 'belongsToMany') {
-                    $fk = $relationConfig['foreign_key'];
-                    if (!in_array($fk, $selectColumns)) {
-                        $selectColumns[] = $fk;
-                    }
-                }
+            $selectStr = implode(',', $selectColumns);
+            $idChunks = array_chunk($ids, 500);
 
-                $selectStr = implode(',', $selectColumns);
+            // Fetch Related Data
+            if ($relationConfig['type'] === 'belongsToMany') {
+                $pivotTable = $relationConfig['pivot_table'];
+                $foreignKey = $relationConfig['foreign_key'];
+                $relatedKey = $relationConfig['related_key'];
 
-                // Fetch Related Data
-                if ($relationConfig['type'] === 'belongsToMany') {
-                    $pivotTable = $relationConfig['pivot_table'];
-                    $foreignKey = $relationConfig['foreign_key'];
-                    $relatedKey = $relationConfig['related_key'];
+                $relatedModel = new $relationConfig['model']();
+                $relatedTable = $relatedModel->getTable();
+                $relatedPk = $relatedModel->primaryKey;
 
-                    $relatedModel = new $relationConfig['model']();
-                    $relatedTable = $relatedModel->getTable();
-                    $relatedPk = $relatedModel->primaryKey;
+                $qualifiedCols = implode(',', array_map(static fn($c): string => "rt.{$c}", $selectColumns));
+                $relatedData = [];
 
-                    $qualifiedCols = implode(',', array_map(fn($c) => "rt.$c", $selectColumns));
-
+                foreach ($idChunks as $chunkIds) {
+                    $placeholders = implode(',', array_fill(0, count($chunkIds), '?'));
                     $sql = "SELECT pt.{$foreignKey} as _pivot_key, {$qualifiedCols} 
                             FROM {$pivotTable} pt 
                             JOIN {$relatedTable} rt ON pt.{$relatedKey} = rt.{$relatedPk}
                             WHERE pt.{$foreignKey} IN ({$placeholders})";
 
                     $stmt = $this->db->prepare($sql);
-                    $stmt->execute(array_values($ids));
-                    $relatedData = $stmt->fetchAll(PDO::FETCH_ASSOC);
+                    $start = microtime(true);
+                    $stmt->execute($chunkIds);
+                    $dur = (microtime(true) - $start) * 1000.0;
+                    Database::logQuery($sql, $chunkIds, $dur);
 
-                    if (method_exists($relatedModel, 'afterLoad')) {
-                        $relatedModel->afterLoad($relatedData);
+                    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+                    if (!empty($rows)) {
+                        array_push($relatedData, ...$rows);
                     }
+                }
 
-                    // Handle nested eager loading
-                    if (!empty($nestedRelations)) {
-                        $relatedModel->with($nestedRelations);
-                        $relatedModel->loadRelations($relatedData);
-                    }
+                if (method_exists($relatedModel, 'afterLoad')) {
+                    $relatedModel->afterLoad($relatedData);
+                }
 
-                    // Group by pivot_key
-                    $relatedMap = [];
-                    foreach ($relatedData as $item) {
-                        $pivotKey = $item['_pivot_key'];
-                        unset($item['_pivot_key']);
-                        $relatedMap[$pivotKey][] = $item;
-                    }
+                // Handle nested eager loading before hiding fields so nested keys remain intact
+                if (!empty($nestedRelations)) {
+                    $relatedModel->with($nestedRelations);
+                    $relatedModel->loadRelations($relatedData);
+                }
 
-                    // Attach to results
-                    foreach ($results as &$result) {
-                        $key = $result[$this->primaryKey] ?? null;
-                        if ($key === null) continue;
-                        $result[$relation] = $relatedMap[$key] ?? [];
+                $relatedHidden = $relatedModel->getHidden();
+                $relatedHiddenMap = !empty($relatedHidden) ? array_flip($relatedHidden) : null;
+
+                // Group by pivot_key and strip hidden fields
+                $relatedMap = [];
+                foreach ($relatedData as $item) {
+                    $pivotKey = $item['_pivot_key'];
+                    unset($item['_pivot_key']);
+                    if ($relatedHiddenMap !== null) {
+                        $item = array_diff_key($item, $relatedHiddenMap);
                     }
-                    unset($result);
-                } else {
-                    // Fetch related data for belongsTo and hasMany
-                    $relatedModel = new $relationConfig['model']();
-                    $sql = "SELECT {$selectStr} FROM {$relatedModel->table} WHERE {$relationConfig['foreign_key']} IN ($placeholders)";
+                    $relatedMap[$pivotKey][] = $item;
+                }
+
+                // Attach to results
+                foreach ($results as &$result) {
+                    $key = $result[$this->primaryKey] ?? null;
+                    if ($key === null) continue;
+                    $result[$relation] = $relatedMap[$key] ?? [];
+                }
+                unset($result);
+            } else {
+                // Fetch related data for belongsTo, hasOne, and hasMany
+                $relatedModel = new $relationConfig['model']();
+                $relatedData = [];
+
+                foreach ($idChunks as $chunkIds) {
+                    $placeholders = implode(',', array_fill(0, count($chunkIds), '?'));
+                    $sql = "SELECT {$selectStr} FROM {$relatedModel->table} WHERE {$relationConfig['foreign_key']} IN ({$placeholders})";
 
                     $stmt = $this->db->prepare($sql);
-                    $stmt->execute(array_values($ids));
-                    $relatedData = $stmt->fetchAll(PDO::FETCH_ASSOC);
+                    $start = microtime(true);
+                    $stmt->execute($chunkIds);
+                    $dur = (microtime(true) - $start) * 1000.0;
+                    Database::logQuery($sql, $chunkIds, $dur);
 
-                    if (method_exists($relatedModel, 'afterLoad')) {
-                        $relatedModel->afterLoad($relatedData);
+                    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+                    if (!empty($rows)) {
+                        array_push($relatedData, ...$rows);
                     }
-
-                    // Handle nested eager loading
-                    if (!empty($nestedRelations)) {
-                        $relatedModel->with($nestedRelations);
-                        $relatedModel->loadRelations($relatedData);
-                    } elseif (method_exists($relatedModel, 'getWith') && !empty($relatedModel->getWith())) {
-                        $relatedModel->loadRelations($relatedData);
-                    }
-
-                    // Group related data by foreign key
-                    $relatedMap = [];
-                    foreach ($relatedData as $item) {
-                        $relatedMap[$item[$relationConfig['foreign_key']]][] = $item;
-                    }
-
-                    // Attach to results
-                    foreach ($results as &$result) {
-                        $key = $result[$relationConfig['local_key']] ?? null;
-                        if ($key === null) continue;
-
-                        $result[$relation] = $relatedMap[$key] ?? [];
-
-                        // If belongsTo or hasOne (single item), unwrap array
-                        if ($relationConfig['type'] === 'belongsTo' || $relationConfig['type'] === 'hasOne') {
-                            $result[$relation] = $result[$relation][0] ?? null;
-                        }
-                    }
-                    unset($result);
                 }
+
+                if (method_exists($relatedModel, 'afterLoad')) {
+                    $relatedModel->afterLoad($relatedData);
+                }
+
+                // Handle nested eager loading before hiding fields so foreign keys remain intact
+                if (!empty($nestedRelations)) {
+                    $relatedModel->with($nestedRelations);
+                    $relatedModel->loadRelations($relatedData);
+                } elseif (method_exists($relatedModel, 'getWith') && !empty($relatedModel->getWith())) {
+                    $relatedModel->loadRelations($relatedData);
+                }
+
+                $relatedHidden = $relatedModel->getHidden();
+                $relatedHiddenMap = !empty($relatedHidden) ? array_flip($relatedHidden) : null;
+                $fk = $relationConfig['foreign_key'];
+
+                // Group related data by foreign key and strip hidden fields
+                $relatedMap = [];
+                foreach ($relatedData as $item) {
+                    $groupKey = $item[$fk];
+                    if ($relatedHiddenMap !== null) {
+                        $item = array_diff_key($item, $relatedHiddenMap);
+                    }
+                    $relatedMap[$groupKey][] = $item;
+                }
+
+                // Attach to results
+                foreach ($results as &$result) {
+                    $key = $result[$relationConfig['local_key']] ?? null;
+                    if ($key === null) continue;
+
+                    $result[$relation] = $relatedMap[$key] ?? [];
+
+                    // If belongsTo or hasOne (single item), unwrap array
+                    if ($relationConfig['type'] === 'belongsTo' || $relationConfig['type'] === 'hasOne') {
+                        $result[$relation] = $result[$relation][0] ?? null;
+                    }
+                }
+                unset($result);
             }
         }
     }
@@ -444,10 +509,11 @@ abstract class ActiveRecord
      */
     public function getRelationConfig(string $name): ?array
     {
-        if (method_exists($this, $name)) {
-            return $this->$name();
+        if (method_exists(self::class, $name) || !method_exists($this, $name)) {
+            return null;
         }
-        return null;
+        $config = $this->$name();
+        return (is_array($config) && isset($config['type'], $config['model'])) ? $config : null;
     }
 
     /**
@@ -513,11 +579,7 @@ abstract class ActiveRecord
         // Validate column names to prevent SQL injection
         $sanitizedCols = array_map(function ($col) {
             if ($col === '*') return $col;
-            // Only allow valid column names (alphanumeric, underscore, and dots for table prefixes)
-            if (!preg_match('/^[a-zA-Z0-9_.]+$/', $col)) {
-                throw new \InvalidArgumentException("Invalid column name: {$col}");
-            }
-            return $col;
+            return $this->validateIdentifier((string)$col, true);
         }, $columns);
 
         $cols = implode(', ', $sanitizedCols);
@@ -580,12 +642,9 @@ abstract class ActiveRecord
     {
         $instance = new static();
 
-        $sanitizedCols = array_map(function ($col) {
+        $sanitizedCols = array_map(function ($col) use ($instance) {
             if ($col === '*') return $col;
-            if (!preg_match('/^[a-zA-Z0-9_-]+$/', $col)) {
-                throw new \InvalidArgumentException("Invalid column name: {$col}");
-            }
-            return $col;
+            return $instance->validateIdentifier((string)$col, true);
         }, $columns);
 
         $cols = implode(', ', $sanitizedCols);
@@ -702,7 +761,7 @@ abstract class ActiveRecord
                 foreach ($this->primaryKey as $index => $key) {
                     $conditions[$key] = $isList ? ($id[$index] ?? null) : ($id[$key] ?? null);
                 }
-            } elseif (is_string($id) && strpos($id, '_') !== false) {
+            } elseif (is_string($id) && str_contains($id, '_')) {
                 // Support virtual ID string "val1_val2_val3"
                 $values = explode('_', $id);
                 foreach ($this->primaryKey as $index => $key) {
@@ -733,10 +792,7 @@ abstract class ActiveRecord
         // Validate column names to prevent SQL injection
         $sanitizedCols = array_map(function ($col) {
             if ($col === '*') return $col;
-            if (!preg_match('/^[a-zA-Z0-9_.]+$/', $col)) {
-                throw new \InvalidArgumentException("Invalid column name: {$col}");
-            }
-            return $col;
+            return $this->validateIdentifier((string)$col, true);
         }, $columns);
 
         $cols = implode(', ', $sanitizedCols);
@@ -750,8 +806,8 @@ abstract class ActiveRecord
             $params[$paramKey] = $value;
         }
 
-        $whereClause = implode(' AND ', $where);
-        $sql = "SELECT {$cols} FROM {$this->table} WHERE {$whereClause}";
+        $whereClause = !empty($where) ? ' WHERE ' . implode(' AND ', $where) : '';
+        $sql = "SELECT {$cols} FROM {$this->table}{$whereClause}";
         $stmt = $this->db->prepare($sql);
         $stmt->execute($params);
         Database::logQuery($sql, $params);
@@ -816,7 +872,7 @@ abstract class ActiveRecord
     {
         $data = $this->filterFillable($data);
 
-        if (!$this->beforeSave($data, true)) {
+        if (!$this->beforeSave($data, true) || empty($data)) {
             return 0;
         }
 
@@ -856,7 +912,7 @@ abstract class ActiveRecord
             $this->afterSave(true, $data);
 
             // Invalidate cache
-            Cache::delete("table_count:{$this->table}");
+            Cache::delete($this->getTableCountCacheKey());
 
             return $id;
         } catch (\PDOException $e) {
@@ -880,7 +936,7 @@ abstract class ActiveRecord
     {
         $data = $this->filterFillable($data);
 
-        if (!$this->beforeSave($data, false)) {
+        if (!$this->beforeSave($data, false) || empty($data)) {
             return false;
         }
 
@@ -943,48 +999,55 @@ abstract class ActiveRecord
             return false;
         }
 
+        $chunkSize = max(1, $chunkSize);
         $chunks = array_chunk($rows, $chunkSize);
+        $fillableMap = !empty($this->fillable) ? array_flip($this->fillable) : null;
         $success = true;
 
-        foreach ($chunks as $chunk) {
-            $preparedRows = [];
-            foreach ($chunk as $row) {
-                $row = $this->filterFillable($row);
-                if ($this->beforeSave($row, true)) {
-                    $preparedRows[] = $row;
+        $startedTransaction = !$this->db->inTransaction();
+        if ($startedTransaction) {
+            $this->db->beginTransaction();
+        }
+
+        try {
+            foreach ($chunks as $chunk) {
+                $preparedRows = [];
+                foreach ($chunk as $row) {
+                    $row = $fillableMap !== null ? array_intersect_key($row, $fillableMap) : $row;
+                    if ($this->beforeSave($row, true) && !empty($row)) {
+                        $preparedRows[] = $row;
+                    }
                 }
-            }
 
-            if (empty($preparedRows)) {
-                continue;
-            }
+                if (empty($preparedRows)) {
+                    continue;
+                }
 
-            // Use keys from the first row to determine columns
-            $firstRow = reset($preparedRows);
-            $columns = array_keys($firstRow);
-            foreach ($columns as $col) {
-                $this->validateIdentifier((string)$col);
-            }
-            $columnNames = implode(', ', $columns);
-
-            $values = [];
-            $params = [];
-
-            foreach ($preparedRows as $index => $row) {
-                $rowPlaceholders = [];
+                // Use keys from the first row to determine columns
+                $firstRow = reset($preparedRows);
+                $columns = array_keys($firstRow);
                 foreach ($columns as $col) {
-                    // Use index to make unique param names
-                    $paramName = ":{$col}_{$index}";
-                    $rowPlaceholders[] = $paramName;
-                    $params[$paramName] = $row[$col] ?? null;
+                    $this->validateIdentifier((string)$col);
                 }
-                $values[] = '(' . implode(', ', $rowPlaceholders) . ')';
-            }
+                $columnNames = implode(', ', $columns);
 
-            $valuesClause = implode(', ', $values);
-            $sql = "INSERT INTO {$this->table} ({$columnNames}) VALUES {$valuesClause}";
+                $values = [];
+                $params = [];
 
-            try {
+                foreach ($preparedRows as $index => $row) {
+                    $rowPlaceholders = [];
+                    foreach ($columns as $col) {
+                        // Use index to make unique param names
+                        $paramName = ":{$col}_{$index}";
+                        $rowPlaceholders[] = $paramName;
+                        $params[$paramName] = $row[$col] ?? null;
+                    }
+                    $values[] = '(' . implode(', ', $rowPlaceholders) . ')';
+                }
+
+                $valuesClause = implode(', ', $values);
+                $sql = "INSERT INTO {$this->table} ({$columnNames}) VALUES {$valuesClause}";
+
                 $stmt = $this->db->prepare($sql);
                 $result = $stmt->execute($params);
                 Database::logQuery($sql, array_slice($params, 0, 10));
@@ -992,14 +1055,27 @@ abstract class ActiveRecord
                 if (!$result) {
                     $success = false;
                 }
-            } catch (\PDOException $e) {
-                Database::logQueryError($e, $sql, array_slice($params, 0, 10));
-                throw $e;
             }
+
+            if ($startedTransaction && $this->db->inTransaction()) {
+                if ($success) {
+                    $this->db->commit();
+                } else {
+                    $this->db->rollBack();
+                }
+            }
+        } catch (\Throwable $e) {
+            if ($startedTransaction && $this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
+            if ($e instanceof \PDOException) {
+                Database::logQueryError($e, $sql ?? '', isset($params) ? array_slice($params, 0, 10) : []);
+            }
+            throw $e;
         }
 
         if ($success) {
-            Cache::delete("table_count:{$this->table}");
+            Cache::delete($this->getTableCountCacheKey());
         }
 
         return $success;
@@ -1015,7 +1091,7 @@ abstract class ActiveRecord
     {
         $data = $this->filterFillable($data);
 
-        if (!$this->beforeSave($data, false)) {
+        if (!$this->beforeSave($data, false) || empty($data)) {
             return 0;
         }
 
@@ -1094,7 +1170,7 @@ abstract class ActiveRecord
             }
 
             // Invalidate cache
-            Cache::delete("table_count:{$this->table}");
+            Cache::delete($this->getTableCountCacheKey());
 
             return $result;
         } catch (\PDOException $e) {
@@ -1133,7 +1209,7 @@ abstract class ActiveRecord
         
         $deleted = $query->delete();
         if ($deleted > 0) {
-            Cache::delete("table_count:{$instance->table}");
+            Cache::delete($instance->getTableCountCacheKey());
         }
         return $deleted;
     }
@@ -1151,15 +1227,16 @@ abstract class ActiveRecord
         $params = [];
 
         foreach ($conditions as $key => $value) {
-            $this->validateIdentifier((string)$key);
-            $where[] = "{$key} = :{$key}";
-            $params[$key] = $value;
+            $this->validateIdentifier((string)$key, true);
+            $paramKey = 'where_' . str_replace('.', '_', (string)$key);
+            $where[] = "{$key} = :{$paramKey}";
+            $params[$paramKey] = $value;
         }
 
         $whereClause = !empty($where) ? ' WHERE ' . implode(' AND ', $where) : '';
 
-        // Cache total count for 5 minutes
-        $cacheKey = "table_count:{$this->table}" . ($whereClause ? hash('xxh3', $whereClause . json_encode($params)) : '');
+        // Cache total count for 5 minutes (scoped by connection and table)
+        $cacheKey = $this->getTableCountCacheKey($whereClause ? hash('xxh3', $whereClause . json_encode($params)) : '');
         $total = (int)Cache::remember($cacheKey, 300, function () use ($whereClause, $params) {
             $countSql = "SELECT COUNT(*) as total FROM {$this->table}{$whereClause}";
             $countStmt = $this->db->prepare($countSql);
@@ -1294,12 +1371,13 @@ abstract class ActiveRecord
     {
         $now = time();
         $ttl = self::$columnsCacheTtlSeconds;
+        $cacheKey = ($this->connection ?? 'default') . ':' . $this->table;
 
         // Serve from cache if present and not expired
-        if (isset(self::$columnsCache[$this->table])) {
-            $cachedAt = self::$columnsCacheTtl[$this->table] ?? 0;
+        if (isset(self::$columnsCache[$cacheKey])) {
+            $cachedAt = self::$columnsCacheTtl[$cacheKey] ?? 0;
             if ($ttl === 0 || ($now - $cachedAt) < $ttl) {
-                return self::$columnsCache[$this->table];
+                return self::$columnsCache[$cacheKey];
             }
             // Expired — fall through to re-fetch
         }
@@ -1333,9 +1411,22 @@ abstract class ActiveRecord
             }
         }
 
-        self::$columnsCache[$this->table]    = $columns;
-        self::$columnsCacheTtl[$this->table] = $now;
+        self::$columnsCache[$cacheKey]    = $columns;
+        self::$columnsMapCache[$cacheKey] = array_fill_keys($columns, true);
+        self::$columnsCacheTtl[$cacheKey] = $now;
         return $columns;
+    }
+
+    /**
+     * Get table columns as an O(1) lookup map ['column_name' => true].
+     *
+     * @return array<string,bool>
+     */
+    protected function getTableColumnsMap(): array
+    {
+        $cacheKey = ($this->connection ?? 'default') . ':' . $this->table;
+        $this->getTableColumns();
+        return self::$columnsMapCache[$cacheKey] ?? [];
     }
 
     /**
@@ -1347,22 +1438,20 @@ abstract class ActiveRecord
             return $data;
         }
 
+        $hiddenMap = array_flip($this->hidden);
+
         // Single record (associative array or non-list)
         if (!array_is_list($data) || !is_array(reset($data))) {
-            foreach ($this->hidden as $field) {
-                unset($data[$field]);
-            }
-            return $data;
+            return array_diff_key($data, $hiddenMap);
         }
 
-        return array_map(function ($item) {
+        foreach ($data as $i => $item) {
             if (is_array($item)) {
-                foreach ($this->hidden as $field) {
-                    unset($item[$field]);
-                }
+                $data[$i] = array_diff_key($item, $hiddenMap);
             }
-            return $item;
-        }, $data);
+        }
+
+        return $data;
     }
 
     /**
@@ -1380,7 +1469,7 @@ abstract class ActiveRecord
         // Automatic audit handling
         if (!$this->useAudit) return true;
 
-        $columns = $this->getTableColumns();
+        $columnMap = $this->getTableColumnsMap();
 
         $defaults = [
             'created_at' => 'created_at',
@@ -1396,23 +1485,23 @@ abstract class ActiveRecord
         $userId = Auth::userId();
 
         if ($insert) {
-            if (in_array($fields['created_at'], $columns) && !isset($data[$fields['created_at']])) {
+            if (isset($columnMap[$fields['created_at']]) && !isset($data[$fields['created_at']])) {
                 $data[$fields['created_at']] = $now;
             }
-            if (in_array($fields['updated_at'], $columns) && !isset($data[$fields['updated_at']])) {
+            if (isset($columnMap[$fields['updated_at']]) && !isset($data[$fields['updated_at']])) {
                 $data[$fields['updated_at']] = $now;
             }
-            if (in_array($fields['created_by'], $columns) && !isset($data[$fields['created_by']]) && $userId !== null) {
+            if (isset($columnMap[$fields['created_by']]) && !isset($data[$fields['created_by']]) && $userId !== null) {
                 $data[$fields['created_by']] = $userId;
             }
-            if (in_array($fields['updated_by'], $columns) && !isset($data[$fields['updated_by']]) && $userId !== null) {
+            if (isset($columnMap[$fields['updated_by']]) && !isset($data[$fields['updated_by']]) && $userId !== null) {
                 $data[$fields['updated_by']] = $userId;
             }
         } else {
-            if (in_array($fields['updated_at'], $columns)) {
+            if (isset($columnMap[$fields['updated_at']])) {
                 $data[$fields['updated_at']] = $now;
             }
-            if (in_array($fields['updated_by'], $columns) && $userId !== null) {
+            if (isset($columnMap[$fields['updated_by']]) && $userId !== null) {
                 $data[$fields['updated_by']] = $userId;
             }
         }
@@ -1492,7 +1581,7 @@ abstract class ActiveRecord
     {
         $data = $this->filterFillable($data);
 
-        if (!$this->beforeSave($data, true)) {
+        if (!$this->beforeSave($data, true) || empty($data)) {
             return 0;
         }
 
@@ -1518,7 +1607,7 @@ abstract class ActiveRecord
             $stmt->execute($data);
             Database::logQuery($sql, $data);
 
-            Cache::delete("table_count:{$this->table}");
+            Cache::delete($this->getTableCountCacheKey());
             return $this->db->lastInsertId();
         } catch (\PDOException $e) {
             Database::logQueryError($e, $sql, $data);
