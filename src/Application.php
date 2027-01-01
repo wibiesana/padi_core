@@ -91,6 +91,15 @@ class Application
         }
 
         $this->registerErrorHandlers();
+
+        // Auto-generate .agents/ context once in development mode if missing
+        if ($this->isDevelopment && !file_exists($this->basePath . '/.agents/skills/padi-php/SKILL.md')) {
+            try {
+                AgentContext::sync($this->basePath);
+            } catch (\Throwable) {
+                // Never interrupt HTTP bootstrap if agent context generation fails
+            }
+        }
     }
 
     private function registerErrorHandlers(): void

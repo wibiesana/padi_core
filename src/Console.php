@@ -101,6 +101,10 @@ class Console
             case 'queue':
                 $this->queueWork();
                 break;
+            case 'sync:agents':
+            case 'agents:sync':
+                $this->syncAgents();
+                break;
             default:
                 echo "\e[31mUnknown command: {$command}\e[0m\n\n";
                 $this->showHelp();
@@ -141,6 +145,10 @@ class Console
         echo "\n \e[33mqueue\e[0m\n";
         echo "  \e[32mqueue:work\e[0m [queue]        Start processing jobs on the queue (--once, --stop-when-empty)\n";
         echo "  \e[32mqueue\e[0m [queue]             Alias for queue:work\n";
+
+        echo "\n \e[33magents\e[0m\n";
+        echo "  \e[32msync:agents\e[0m               Sync AI agent context in .agents/skills/padi-php/ (--force)\n";
+        echo "  \e[32magents:sync\e[0m               Alias for sync:agents\n";
     }
 
     private function serve(): void
@@ -173,6 +181,8 @@ class Console
             echo "\e[31mError: Public directory not found at {$publicDir}\e[0m\n";
             return;
         }
+
+        $this->syncAgentsQuietly();
 
         echo "\e[32mStarting Padi development server:\e[0m http://{$host}:{$port}\n";
         echo "Press Ctrl+C to stop.\n";
@@ -215,6 +225,7 @@ class Console
         }
 
         $modeLabel = $worker ? 'Worker Mode' : 'Standard Mode';
+        $this->syncAgentsQuietly();
         echo "\e[32mStarting FrankenPHP server ({$modeLabel}):\e[0m http://{$host}:{$port}\n";
         echo "Press Ctrl+C to stop.\n\n";
 
@@ -313,6 +324,7 @@ class Console
 
         $generator = new Generator();
         $generator->generateController($name, $this->getOptions());
+        $this->syncAgentsQuietly();
     }
 
     private function createModel(): void
@@ -326,6 +338,7 @@ class Console
 
         $generator = new Generator();
         $generator->generateModel($tableName, $this->getOptions());
+        $this->syncAgentsQuietly();
     }
 
     private function createMigration(): void
@@ -382,6 +395,8 @@ PHP;
         } else {
             $migrator->migrate();
         }
+
+        $this->syncAgentsQuietly();
     }
 
     private function migrateRollback(): void
@@ -389,6 +404,7 @@ PHP;
         $migrator = new Migrator();
         $steps = (int)($this->getOptions()['step'] ?? 1);
         $migrator->rollback($steps);
+        $this->syncAgentsQuietly();
     }
 
     private function migrateStatus(): void
@@ -441,6 +457,7 @@ PHP;
 
         $generator = new Generator();
         $generator->generateCrud($tableName, $options);
+        $this->syncAgentsQuietly();
     }
 
     private function generateCrudAll(): void
@@ -483,12 +500,14 @@ PHP;
         $generator = new Generator();
         $generator->generateCrudAll($options);
         echo "\e[32m✓ Bulk CRUD generation completed!\e[0m\n";
+        $this->syncAgentsQuietly();
     }
 
     private function init(): void
     {
         $wizard = new SetupWizard($this->baseDir);
         $wizard->run();
+        $this->syncAgentsQuietly();
     }
 
     private function queueWork(): void
@@ -508,6 +527,41 @@ PHP;
         }
 
         Queue::work($queue, $once, $stopWhenEmpty);
+    }
+
+    private function syncAgents(): void
+    {
+        $force = $this->hasOption('force');
+        $result = AgentContext::sync($this->baseDir, $force);
+
+        if (!$result['synced']) {
+            $reason = $result['skipped_reason'] ?? 'unknown reason';
+            echo "\e[33mSkipped AI context sync:\e[0m {$reason}\n";
+            if (!AgentContext::isDevelopment() && !$force) {
+                echo "Use \e[36mphp padi sync:agents --force\e[0m to override in non-development environments.\n";
+            }
+            return;
+        }
+
+        echo "\e[32m✓ Synced AI agent context:\e[0m "
+            . count($result['files']) . " file(s), "
+            . $result['table_count'] . " table(s), "
+            . $result['route_count'] . " route(s)\n";
+        foreach ($result['files'] as $file) {
+            echo "  - {$file}\n";
+        }
+    }
+
+    private function syncAgentsQuietly(): void
+    {
+        try {
+            $result = AgentContext::sync($this->baseDir);
+            if ($result['synced']) {
+                echo "\e[36mℹ Synced AI agent context (.agents/skills/padi-php/)\e[0m\n";
+            }
+        } catch (\Throwable $e) {
+            echo "\e[33mWarning: Could not sync AI agent context: {$e->getMessage()}\e[0m\n";
+        }
     }
 
     // =========================================================================
